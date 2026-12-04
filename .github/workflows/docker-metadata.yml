@@ -234,8 +234,36 @@ jobs:
           apt-get -s --no-remove install "${specs[@]}" > "$base/simulation.txt" 2>&1
           stage=TRANSACTION_PROVENANCE
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, subprocess
+          import hashlib, json, os, pathlib, re, subprocess, sys
+          def persist_transaction_failure(out, line, line_number, simulation, records):
+              # Diagnostics only: the parser and its fail-closed assertion are unchanged.
+              # Reveal only tokens already present in authenticated public package indexes.
+              known = {'Inst','Conf','Remv','Purg','Ubuntu','Docker','CE','amd64','all',
+                       'Ubuntu:24.04/noble','Ubuntu:24.04/noble-updates',
+                       'Ubuntu:24.04/noble-security','Docker:24.04/noble','noble:stable'}
+              for name, version, architecture in records:
+                  known.update((name, version, architecture, name + ':' + architecture))
+              redacted = 0
+              def safe_token(token):
+                  nonlocal redacted
+                  if not token or token in (' ', '\t', '(', ')', '[', ']', ',') or token in known:
+                      return token
+                  redacted += 1
+                  return '[REDACTED sha256=' + hashlib.sha256(token.encode()).hexdigest() + ']'
+              if len(line) <= 4096:
+                  sanitized = ''.join(safe_token(token) for token in re.split(r'([ \t()\[\],])', line))
+              else:
+                  sanitized, redacted = '[OVERSIZED_LINE_REDACTED]', 1
+              receipt = {'stage':'TRANSACTION_PROVENANCE','token':'UNRECOGNIZED_TRANSACTION_LINE',
+                  'field':'InstRecord','line_number':line_number,'line_length':len(line),
+                  'line_sha256_utf8':hashlib.sha256(line.encode()).hexdigest(),
+                  'simulation_sha256_utf8':hashlib.sha256(simulation.encode()).hexdigest(),
+                  'sanitized_line':sanitized,'redacted_tokens':redacted,'exact_line_retained':redacted == 0}
+              (out/'failure.json').write_text(json.dumps(receipt, indent=2)+'\n')
+              print(json.dumps(receipt), file=sys.stderr)
           base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
+          # Preserve complete native simulation bytes before any transaction verification.
+          (out/'simulation.txt').write_bytes((base/'simulation.txt').read_bytes())
           records = {}
           for p in sorted((base/'lists').glob('*_Packages*')):
               if p.name.startswith('download.docker.com_linux_ubuntu_dists_noble_stable_'): origin = 'Docker'
@@ -254,9 +282,11 @@ jobs:
           simulation = (base/'simulation.txt').read_text()
           assert not re.search(r'^(Remv|Purg) ', simulation, re.M), 'UNEXPECTED_REMOVAL'
           transaction = []
-          for line in simulation.splitlines():
+          for line_number, line in enumerate(simulation.splitlines(), 1):
               if not line.startswith('Inst '): continue
               match = re.fullmatch(r'Inst (\S+)(?: \[[^]]+\])? \((\S+) .*\)', line)
+              if not match:
+                  persist_transaction_failure(out, line, line_number, simulation, records)
               assert match, 'UNRECOGNIZED_TRANSACTION_LINE'
               name, version = match.groups()
               parts = name.split(':')
