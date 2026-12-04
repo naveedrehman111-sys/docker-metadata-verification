@@ -193,6 +193,22 @@ jobs:
                   if not values or len(values) != len(set(values)) or not required <= set(values) or not set(values) <= allowed:
                       reject(release,'RELEASE_IDENTITY',field,' '.join(sorted(required)),raw,'RELEASE_IDENTITY_INVALID')
               return {k:fields[k] for k in ('Origin','Label','Suite','Codename','Architectures','Components') if k in fields}
+          def release_checksums(text):
+              entries, inside = {}, False
+              for line in text.splitlines():
+                  if line == 'SHA256:':
+                      assert not entries and not inside, 'DUPLICATE_RELEASE_SHA256_SECTION'
+                      inside = True
+                      continue
+                  if inside and not line.startswith((' ', '\t')): inside = False
+                  if not inside: continue
+                  match = re.fullmatch(r'\s+([a-fA-F0-9]{64})\s+(\d+)\s+([A-Za-z0-9_+@./~\-]+)', line)
+                  assert match, 'MALFORMED_RELEASE_SHA256_ENTRY'
+                  digest, size, path = match.groups()
+                  assert not path.startswith('/') and '..' not in pathlib.PurePosixPath(path).parts and path not in entries, 'INVALID_RELEASE_INDEX_PATH'
+                  entries[path] = {'sha256':digest.lower(),'size':int(size)}
+              assert entries, 'MISSING_RELEASE_SHA256_ENTRIES'
+              return entries
           def main():
               base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
               releases = sorted((base/'lists').glob('*_InRelease'))
@@ -211,7 +227,9 @@ jobs:
                       fields = verify_signed_identity(p.read_text(),verified.stdout,verified.returncode,release_policy(origin,suite),p.name)
                       receipts.append({'index':p.name,'origin':origin,'suite':suite,'fields':fields,
                           'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
+                          'sha256_entries':release_checksums(p.read_text()),
                           'valid_signature_fingerprints':[x.split()[2] for x in verified.stdout.splitlines() if x.startswith('[GNUPG:] VALIDSIG ')]})
+                      (out/('release-'+p.name)).write_bytes(p.read_bytes())
               except ReleaseVerificationError as error:
                   (out/'failure.json').write_text(json.dumps(error.receipt,indent=2)+'\n')
                   print(json.dumps(error.receipt),file=sys.stderr)
@@ -225,7 +243,8 @@ jobs:
           requested=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
           specs=()
           for package in "${requested[@]}"; do
-            version=$(apt-cache policy "$package" | awk '/Candidate:/ {print $2}')
+            apt-cache policy "$package" > "$base/policy-$package.txt"
+            version=$(awk '/Candidate:/ {print $2}' "$base/policy-$package.txt")
             test -n "$version" && test "$version" != '(none)'
             specs+=("$package=$version")
           done
@@ -235,8 +254,126 @@ jobs:
           stage=TRANSACTION_PROVENANCE
           python3 - <<'PY'
           import hashlib, json, os, pathlib, re, subprocess, sys
-          def persist_transaction_failure(out, line, line_number, simulation, records):
-              # Diagnostics only: the parser and its fail-closed assertion are unchanged.
+          def candidate_snapshots(base):
+              requested = ('docker-ce','docker-ce-cli','containerd.io','docker-buildx-plugin','docker-compose-plugin')
+              specs = (base/'requested.txt').read_text().splitlines()
+              snapshots = {}
+              version = r'(?:[0-9]+:)?[0-9][A-Za-z0-9.+~\-]*(?<!-)'
+              for name in requested:
+                  raw = (base/('policy-'+name+'.txt')).read_bytes()
+                  text = raw.decode('utf-8')
+                  candidates = []
+                  for line in text.splitlines():
+                      clean = line.strip()
+                      if clean in (name+':','Installed: (none)','Version table:'): continue
+                      match = re.fullmatch('Candidate: ('+version+')', clean)
+                      if match:
+                          candidates.append(match[1])
+                          continue
+                      assert re.fullmatch(r'(?:\*\*\* )?'+version+r' -?\d+', clean) or re.fullmatch(
+                          r'-?\d+ https://download\.docker\.com/linux/ubuntu/? noble/stable amd64 Packages', clean), 'UNSAFE_OR_UNEXPECTED_CANDIDATE_SNAPSHOT'
+                  assert len(candidates) == 1 and name+'='+candidates[0] in specs, 'CANDIDATE_SNAPSHOT_MISMATCH'
+                  snapshots[name] = {'candidate':candidates[0],'original_policy':text,'sha256':hashlib.sha256(raw).hexdigest()}
+              assert len(specs) == len(requested) and set(specs) == {name+'='+s['candidate'] for name,s in snapshots.items()}, 'REQUESTED_SNAPSHOT_MISMATCH'
+              return snapshots
+          def authenticated_index(path, raw, releases):
+              match = re.fullmatch(r'(archive\.ubuntu\.com_ubuntu|security\.ubuntu\.com_ubuntu|download\.docker\.com_linux_ubuntu)_dists_'
+                  r'(noble(?:-updates|-security)?)_(main|restricted|universe|multiverse|stable)_binary-amd64_Packages(?:\.(?:lz4|xz|gz))?', path.name)
+              assert match, 'UNAPPROVED_PACKAGE_INDEX'
+              host, suite, component = match.groups()
+              release_name = host+'_dists_'+suite+'_InRelease'
+              assert release_name in releases, 'UNAUTHENTICATED_PACKAGE_INDEX'
+              release = releases[release_name]
+              expected_origin = 'Docker' if host.startswith('download.docker.com_') else 'Ubuntu'
+              assert release['origin'] == expected_origin and release['suite'] == suite, 'PACKAGE_INDEX_RELEASE_IDENTITY_MISMATCH'
+              assert (component == 'stable') == (expected_origin == 'Docker'), 'PACKAGE_INDEX_COMPONENT_MISMATCH'
+              relative = component+'/binary-amd64/Packages'
+              expected = release['sha256_entries'].get(relative)
+              digest = hashlib.sha256(raw).hexdigest()
+              assert expected and expected['size'] == len(raw) and expected['sha256'] == digest, 'SIGNED_PACKAGE_INDEX_HASH_MISMATCH'
+              return {'index':path.name,'origin':expected_origin,'release_index':release_name,'release_sha256':release['sha256'],
+                  'release_path':relative,'uncompressed_sha256':digest,'uncompressed_size':len(raw),
+                  'cached_file_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                  'verification':'UNCOMPRESSED_PACKAGES_SHA256_EQUALS_SIGNED_RELEASE_ENTRY'}
+          class TransactionVerificationError(AssertionError):
+              def __init__(self, token, line_number, line):
+                  self.line_number, self.line = line_number, line
+                  super().__init__(token)
+          def parse_simulation(simulation, exit_code):
+              def fail(token, number, line):
+                  raise TransactionVerificationError(token, number, line)
+              if exit_code != 0:
+                  fail('APT_SIMULATION_FAILED', 0, '')
+              version = r'(?:[0-9]+:)?[0-9][A-Za-z0-9.+~\-]*(?<!-)'
+              pattern = (r'(Inst|Conf) ([a-z0-9][a-z0-9+.\-]+)(?::(amd64|all))?'
+                  + r'(?: \[(' + version + r')\])? \((' + version
+                  + r') ([^\[\]\r\n()]+) \[(amd64|all)\]\)( \[\])?')
+              allowed_repositories = {'Ubuntu:24.04/noble','Ubuntu:24.04/noble-updates',
+                                      'Ubuntu:24.04/noble-security','Docker CE:noble'}
+              headers = {'The following additional packages will be installed:', 'Suggested packages:',
+                         'Recommended packages:', 'The following NEW packages will be installed:'}
+              notes = {'NOTE: This is only a simulation!',
+                       '      apt-get needs root privileges for real execution.',
+                       '      Keep also in mind that locking is deactivated,',
+                       "      so don't depend on the relevance to the real current situation!"}
+              operations, installed, configured, announced = [], {}, set(), set()
+              summary, section = None, None
+              lines = simulation.splitlines()
+              for number, line in enumerate(lines, 1):
+                  if not line: continue
+                  if line.startswith(('Remv ', 'Purg ')):
+                      fail('UNEXPECTED_REMOVAL', number, line)
+                  if line.startswith(('Inst ', 'Conf ')):
+                      match = re.fullmatch(pattern, line)
+                      if not match:
+                          fail('UNRECOGNIZED_TRANSACTION_LINE', number, line)
+                      action, name, qualifier, previous, selected, repository, architecture, empty = match.groups()
+                      repositories = repository.split(', ')
+                      if len(set(repositories)) != len(repositories) or not set(repositories) <= allowed_repositories:
+                          fail('UNAPPROVED_TRANSACTION_REPOSITORY', number, line)
+                      if (qualifier and qualifier != architecture) or (action == 'Conf' and previous is not None):
+                          fail('INVALID_TRANSACTION_IDENTITY', number, line)
+                      operation = {'action':action,'package':name,'qualified_package':name + (':' + qualifier if qualifier else ''),
+                          'version':selected,'previous_version':previous,'architecture':architecture,
+                          'repository_text':repository,'repositories':repositories,
+                          'empty_diagnostic':empty is not None,'line_number':number}
+                      if action == 'Inst':
+                          if name in installed:
+                              fail('EMPTY_OR_DUPLICATE_TRANSACTION', number, line)
+                          installed[name] = operation
+                      else:
+                          original = installed.get(name)
+                          if name in configured or original is None or any(original[k] != operation[k]
+                                  for k in ('version','architecture','repository_text','qualified_package')):
+                              fail('CONFLICTING_CONFIGURATION', number, line)
+                          configured.add(name)
+                      operations.append(operation)
+                      continue
+                  if not operations:
+                      if line in notes or re.fullmatch(r'(Reading package lists|Building dependency tree|Reading state information)\.\.\.(?: Done)?', line):
+                          section = None
+                          continue
+                      if line in headers:
+                          section = line
+                          continue
+                      if section and re.fullmatch(r'  [a-z0-9|][a-z0-9+.\- |]*', line):
+                          if section == 'The following NEW packages will be installed:':
+                              for name in line.split():
+                                  if not re.fullmatch(r'[a-z0-9][a-z0-9+.\-]+', name) or name in announced:
+                                      fail('INVALID_ANNOUNCED_TRANSACTION', number, line)
+                                  announced.add(name)
+                          continue
+                      counts = re.fullmatch(r'(\d+) upgraded, (\d+) newly installed, (\d+) to remove and (\d+) not upgraded\.', line)
+                      if counts and summary is None:
+                          summary = [int(x) for x in counts.groups()]
+                          section = None
+                          continue
+                  fail('UNRECOGNIZED_TRANSACTION_LINE', number, line)
+              if not installed or summary is None or summary != [0,len(installed),0,0] or announced != set(installed) or configured != set(installed):
+                  fail('INCOMPLETE_TRANSACTION', len(lines), lines[-1] if lines else '')
+              return {'operations':operations,'installation_count':len(installed),
+                      'configuration_count':len(configured),'announced_packages':sorted(announced),'summary':summary}
+          def persist_transaction_failure(out, line, line_number, simulation, records, token='UNRECOGNIZED_TRANSACTION_LINE'):
               # Reveal only tokens already present in authenticated public package indexes.
               known = {'Inst','Conf','Remv','Purg','Ubuntu','Docker','CE','amd64','all',
                        'Ubuntu:24.04/noble','Ubuntu:24.04/noble-updates',
@@ -254,8 +391,8 @@ jobs:
                   sanitized = ''.join(safe_token(token) for token in re.split(r'([ \t()\[\],])', line))
               else:
                   sanitized, redacted = '[OVERSIZED_LINE_REDACTED]', 1
-              receipt = {'stage':'TRANSACTION_PROVENANCE','token':'UNRECOGNIZED_TRANSACTION_LINE',
-                  'field':'InstRecord','line_number':line_number,'line_length':len(line),
+              receipt = {'stage':'TRANSACTION_PROVENANCE','token':token,
+                  'field':'TransactionRecord','line_number':line_number,'line_length':len(line),
                   'line_sha256_utf8':hashlib.sha256(line.encode()).hexdigest(),
                   'simulation_sha256_utf8':hashlib.sha256(simulation.encode()).hexdigest(),
                   'sanitized_line':sanitized,'redacted_tokens':redacted,'exact_line_retained':redacted == 0}
@@ -264,43 +401,51 @@ jobs:
           base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
           # Preserve complete native simulation bytes before any transaction verification.
           (out/'simulation.txt').write_bytes((base/'simulation.txt').read_bytes())
-          records = {}
+          snapshots = candidate_snapshots(base)
+          (out/'candidate-snapshots.json').write_text(json.dumps(snapshots, indent=2)+'\n')
+          releases = {r['index']:r for r in json.loads((out/'signatures.json').read_text())['releases']}
+          records, indexes = {}, []
           for p in sorted((base/'lists').glob('*_Packages*')):
-              if p.name.startswith('download.docker.com_linux_ubuntu_dists_noble_stable_'): origin = 'Docker'
-              elif p.name.startswith(('archive.ubuntu.com_ubuntu_dists_', 'security.ubuntu.com_ubuntu_dists_')): origin = 'Ubuntu'
-              else: raise AssertionError('UNAPPROVED_PACKAGE_INDEX')
-              data = subprocess.check_output(['/usr/lib/apt/apt-helper', 'cat-file', str(p)], text=True)
+              raw = subprocess.check_output(['/usr/lib/apt/apt-helper', 'cat-file', str(p)])
+              index = authenticated_index(p, raw, releases)
+              indexes.append(index)
+              origin, data = index['origin'], raw.decode('utf-8')
               for paragraph in data.split('\n\n'):
                   fields = dict(line.split(': ', 1) for line in paragraph.splitlines() if ': ' in line and not line.startswith(' '))
                   if not {'Package','Version','Architecture','Filename','SHA256'} <= fields.keys(): continue
                   key = (fields['Package'], fields['Version'], fields['Architecture'])
                   record = {'package': key[0], 'version': key[1], 'architecture': key[2], 'origin': origin,
-                            'filename': fields['Filename'], 'package_sha256': fields['SHA256'], 'index': p.name}
+                            'filename': fields['Filename'], 'package_sha256': fields['SHA256'], 'index': p.name,
+                            'index_provenance':index,'record_text':paragraph,'record_sha256':hashlib.sha256(paragraph.encode()).hexdigest()}
                   assert re.fullmatch(r'[0-9a-fA-F]{64}', record['package_sha256']), 'INVALID_PACKAGE_DIGEST'
                   assert not record['filename'].startswith('/') and '..' not in pathlib.PurePosixPath(record['filename']).parts, 'INVALID_PACKAGE_PATH'
                   records.setdefault(key, []).append(record)
+          assert indexes, 'NO_AUTHENTICATED_PACKAGE_INDEXES'
+          (out/'authenticated-indexes.json').write_text(json.dumps(indexes, indent=2)+'\n')
           simulation = (base/'simulation.txt').read_text()
           assert not re.search(r'^(Remv|Purg) ', simulation, re.M), 'UNEXPECTED_REMOVAL'
+          try:
+              parsed = parse_simulation(simulation, 0)  # Reached only after native apt-get -s exits zero.
+          except TransactionVerificationError as error:
+              persist_transaction_failure(out, error.line, error.line_number, simulation, records, str(error))
+              raise
           transaction = []
-          for line_number, line in enumerate(simulation.splitlines(), 1):
-              if not line.startswith('Inst '): continue
-              match = re.fullmatch(r'Inst (\S+)(?: \[[^]]+\])? \((\S+) .*\)', line)
-              if not match:
-                  persist_transaction_failure(out, line, line_number, simulation, records)
-              assert match, 'UNRECOGNIZED_TRANSACTION_LINE'
-              name, version = match.groups()
-              parts = name.split(':')
-              assert len(parts) <= 2 and (len(parts) == 1 or parts[1] in ('amd64','all')), 'UNEXPECTED_ARCHITECTURE'
-              options = records.get((parts[0], version, 'amd64'), []) + records.get((parts[0], version, 'all'), [])
+          for operation in parsed['operations']:
+              if operation['action'] != 'Inst': continue
+              name, version = operation['package'], operation['version']
+              options = records.get((name, version, operation['architecture']), [])
               assert options, 'TRANSACTION_PACKAGE_NOT_IN_SIGNED_INDEX'
               assert len({(r['package_sha256'], r['filename'], r['origin']) for r in options}) == 1, 'AMBIGUOUS_PACKAGE_PROVENANCE'
-              transaction.append(options[0])
+              expected_origin = {'Docker' if r == 'Docker CE:noble' else 'Ubuntu' for r in operation['repositories']}
+              assert expected_origin == {options[0]['origin']}, 'TRANSACTION_REPOSITORY_PROVENANCE_FAILED'
+              transaction.append(dict(options[0], source_indexes=[o['index_provenance'] for o in options]))
           assert transaction and len({r['package'] for r in transaction}) == len(transaction), 'EMPTY_OR_DUPLICATE_TRANSACTION'
           by_name = {r['package']: r for r in transaction}
           candidates = []
           for spec in (base/'requested.txt').read_text().splitlines():
               name, version = spec.split('=',1)
               assert name in by_name and by_name[name]['version'] == version and by_name[name]['origin'] == 'Docker', 'REQUESTED_CANDIDATE_PROVENANCE_FAILED'
+              assert snapshots[name]['candidate'] == version, 'CANDIDATE_PROVENANCE_SNAPSHOT_MISMATCH'
               candidates.append(by_name[name])
           after = subprocess.check_output(['dpkg-query','-W','-f=${binary:Package}\t${Version}\n'], text=True)
           assert after == (base/'host-packages-before.txt').read_text(), 'RUNNER_PACKAGE_DATABASE_CHANGED'
@@ -308,11 +453,21 @@ jobs:
           (out/'candidates.json').write_text(json.dumps(candidates, indent=2)+'\n')
           proposal = {'simulation_baseline': 'EMPTY_DPKG_STATUS', 'install_recommends': True,
                       'package_count': len(transaction), 'transaction': transaction, 'docker_installation': 'NO',
+                      'operations':parsed['operations'],'operation_count':len(parsed['operations']),
+                      'installation_count':parsed['installation_count'],'configuration_count':parsed['configuration_count'],
                       'runner_package_database_unchanged': True, 'package_payload_verification': 'NOT_PERFORMED_NO_DEBS_DOWNLOADED',
                       'provenance': 'APT_AUTHENTICATED_INDEXES_PLUS_EXPLICIT_INRELEASE_SIGNATURE_VERIFICATION',
                       'simulation_sha256': hashlib.sha256(simulation.encode()).hexdigest()}
           (out/'dependency-proposal.json').write_text(json.dumps(proposal, indent=2)+'\n')
           (out/'simulation.txt').write_text(simulation)
+          receipt = {'mode':'METADATA_ONLY','result':'PASS','native_apt_simulation_exit_code':0,
+              'signed_release_count':len(releases),'authenticated_index_count':len(indexes),'package_count':len(transaction),
+              'installation_count':parsed['installation_count'],'configuration_count':parsed['configuration_count'],
+              'candidate_versions':{n:s['candidate'] for n,s in snapshots.items()},'runner_package_database_unchanged':True,
+              'docker_installation':'NO','package_payload_downloads':'NO','service_start_commands':'NONE',
+              'evidence_sha256':{name:hashlib.sha256((out/name).read_bytes()).hexdigest() for name in (
+                  'simulation.txt','candidate-snapshots.json','authenticated-indexes.json','dependency-proposal.json','signatures.json')}}
+          (out/'execution-receipt.json').write_text(json.dumps(receipt, indent=2)+'\n')
           PY
           stage=PASS
 
@@ -325,6 +480,13 @@ jobs:
             ${{ runner.temp }}/docker-metadata-report/status.txt
             ${{ runner.temp }}/docker-metadata-report/runner.json
             ${{ runner.temp }}/docker-metadata-report/signatures.json
+            ${{ runner.temp }}/docker-metadata-report/release-archive.ubuntu.com_ubuntu_dists_noble_InRelease
+            ${{ runner.temp }}/docker-metadata-report/release-archive.ubuntu.com_ubuntu_dists_noble-updates_InRelease
+            ${{ runner.temp }}/docker-metadata-report/release-security.ubuntu.com_ubuntu_dists_noble-security_InRelease
+            ${{ runner.temp }}/docker-metadata-report/release-download.docker.com_linux_ubuntu_dists_noble_InRelease
+            ${{ runner.temp }}/docker-metadata-report/candidate-snapshots.json
+            ${{ runner.temp }}/docker-metadata-report/authenticated-indexes.json
+            ${{ runner.temp }}/docker-metadata-report/execution-receipt.json
             ${{ runner.temp }}/docker-metadata-report/failure.json
             ${{ runner.temp }}/docker-metadata-report/candidates.json
             ${{ runner.temp }}/docker-metadata-report/dependency-proposal.json
