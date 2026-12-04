@@ -1,0 +1,230 @@
+name: Standalone Ubuntu Docker metadata only
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: 'Type ONE_METADATA_ONLY_NO_INSTALL after separate owner approval'
+        required: true
+        type: string
+      zero_cost_verified:
+        description: 'Owner verified repository-owner compute/storage allowance and no paid overage'
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+concurrency:
+  group: standalone-metadata-only
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    if: ${{ inputs.zero_cost_verified && inputs.approval == 'ONE_METADATA_ONLY_NO_INSTALL' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      # No checkout, service containers, repository secrets, installs or daemon commands.
+      - name: Verify signed metadata and simulate dependency transaction
+        id: metadata
+        timeout-minutes: 12
+        run: |
+          umask 077
+          export LC_ALL=C TZ=UTC
+          base=$(mktemp -d "$RUNNER_TEMP/apt-metadata.XXXXXXXX")
+          report="$RUNNER_TEMP/docker-metadata-report"
+          mkdir -m 700 "$report" "$base/empty" "$base/lists" "$base/archives" "$base/sources" "$base/gnupg" "$base/cache"
+          mkdir -m 700 "$base/lists/partial" "$base/archives/partial"
+          export GNUPGHOME="$base/gnupg"
+          export REPORT_DIR="$report" METADATA_BASE="$base"
+          stage=HOST_CHECK
+          finish() {
+            code=$?
+            trap - EXIT
+            printf 'Stage=%s\nExitCode=%s\nDockerInstallation=NO\nPackagePayloadDownloads=NO\n' "$stage" "$code" > "$report/status.txt"
+            (cd "$report"; find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+            if [ "$(du -sb "$report" | cut -f1)" -gt 5242880 ]; then
+              printf 'ARTIFACT_SIZE_GATE_FAILED\n' >&2
+              exit 1
+            fi
+            printf 'artifact_safe=true\n' >> "$GITHUB_OUTPUT"
+            exit "$code"
+          }
+          trap finish EXIT
+          . /etc/os-release
+          test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$VERSION_CODENAME" = noble
+          test "$(dpkg --print-architecture)" = amd64
+          for bin in curl gpg gpgv apt-get apt-cache python3 sha256sum; do command -v "$bin" >/dev/null; done
+          test -x /usr/lib/apt/apt-helper
+          test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          memory = int(next(x.split()[1] for x in pathlib.Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')))
+          disk = os.statvfs(os.environ['METADATA_BASE'])
+          assert memory >= 1024 * 1024, 'RUNNER_MEMORY_LOW'
+          assert disk.f_bavail * disk.f_frsize >= 2 * 1024**3, 'RUNNER_DISK_LOW'
+          baseline = subprocess.check_output(['dpkg-query', '-W', '-f=${binary:Package}\t${Version}\n'], text=True)
+          pathlib.Path(os.environ['METADATA_BASE'], 'host-packages-before.txt').write_text(baseline)
+          data = {'os': 'ubuntu-24.04', 'architecture': 'amd64', 'available_memory_kib': memory,
+                  'available_disk_bytes': disk.f_bavail * disk.f_frsize, 'runner_image_version': os.environ.get('ImageVersion', 'UNKNOWN'),
+                  'simulation_baseline': 'EMPTY_DPKG_STATUS_NOT_GITHUB_PREINSTALLED_PACKAGES'}
+          pathlib.Path(os.environ['REPORT_DIR'], 'runner.json').write_text(json.dumps(data, indent=2)+'\n')
+          PY
+          stage=SIGNING_KEY_CHECK
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 45 \
+            https://download.docker.com/linux/ubuntu/gpg -o "$base/docker.asc"
+          # Independently reviewed values; never derive expected trust from this download.
+          printf '%s  %s\n' 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570 "$base/docker.asc" | sha256sum --check --status
+          gpg --batch --with-colons --show-keys --fingerprint "$base/docker.asc" > "$base/docker-key.txt" 2>/dev/null
+          test "$(awk -F: '$1=="pub" {n++} END {print n+0}' "$base/docker-key.txt")" = 1
+          test "$(awk -F: '$1=="fpr" {print $10; exit}' "$base/docker-key.txt")" = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+          gpg --batch --dearmor < "$base/docker.asc" > "$base/docker.gpg"
+          gpg --batch --with-colons --show-keys --fingerprint /usr/share/keyrings/ubuntu-archive-keyring.gpg \
+            > "$base/ubuntu-key.txt" 2>/dev/null
+          awk -F: '$1=="fpr" {print $10}' "$base/ubuntu-key.txt" | grep -qx F6ECB3762474EDA9D21B7022871920D1991BC93C
+          : > "$base/status"
+          cat > "$base/sources/official.list" <<EOF
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main restricted universe multiverse
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main restricted universe multiverse
+          deb [arch=amd64 signed-by=$base/docker.gpg] https://download.docker.com/linux/ubuntu noble stable
+          EOF
+          cat > "$base/apt.conf" <<EOF
+          Dir::Etc::main "/dev/null";
+          Dir::Etc::parts "$base/empty";
+          Dir::Etc::sourcelist "$base/sources/official.list";
+          Dir::Etc::sourceparts "$base/empty";
+          Dir::Etc::preferences "/dev/null";
+          Dir::Etc::preferencesparts "$base/empty";
+          Dir::State::status "$base/status";
+          Dir::State::extended_states "$base/extended_states";
+          Dir::State::lists "$base/lists";
+          Dir::Cache "$base/cache";
+          Dir::Cache::archives "$base/archives";
+          APT::Architecture "amd64";
+          APT::Architectures { "amd64"; };
+          APT::Install-Recommends "true";
+          APT::Install-Suggests "false";
+          Acquire::Languages "none";
+          APT::Get::AllowUnauthenticated "false";
+          Acquire::AllowInsecureRepositories "false";
+          Acquire::AllowDowngradeToInsecureRepositories "false";
+          Acquire::Check-Valid-Until "true";
+          Acquire::Check-Date "true";
+          Acquire::https::Verify-Peer "true";
+          Acquire::https::Verify-Host "true";
+          Acquire::Retries "0";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          APT::Get::List-Cleanup "false";
+          EOF
+          export APT_CONFIG="$base/apt.conf"
+          stage=SIGNED_METADATA
+          apt-get update -o APT::Get::Update::Error-Mode=any > "$base/apt-update.log" 2>&1
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
+          releases = sorted((base/'lists').glob('*_InRelease'))
+          expected = {
+              'archive.ubuntu.com_ubuntu_dists_noble_InRelease': ('Ubuntu', 'noble', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+              'archive.ubuntu.com_ubuntu_dists_noble-updates_InRelease': ('Ubuntu', 'noble-updates', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+              'security.ubuntu.com_ubuntu_dists_noble-security_InRelease': ('Ubuntu', 'noble-security', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+              'download.docker.com_linux_ubuntu_dists_noble_InRelease': ('Docker', 'noble', str(base/'docker.gpg'))}
+          assert {p.name for p in releases} == set(expected), 'UNEXPECTED_RELEASE_SET'
+          receipts = []
+          for p in releases:
+              origin, suite, keyring = expected[p.name]
+              verified = subprocess.run(['gpgv', '--status-fd=1', '--keyring', keyring, str(p)], capture_output=True, text=True)
+              assert verified.returncode == 0 and '[GNUPG:] VALIDSIG ' in verified.stdout, 'RELEASE_SIGNATURE_INVALID'
+              fields = dict(line.split(': ', 1) for line in p.read_text().splitlines() if ': ' in line and not line.startswith(' '))
+              assert fields.get('Origin') == origin and fields.get('Suite') == suite and fields.get('Codename') == 'noble', 'RELEASE_IDENTITY_INVALID'
+              receipts.append({'index': p.name, 'origin': origin, 'suite': suite, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+                               'valid_signature_fingerprints': [x.split()[2] for x in verified.stdout.splitlines() if x.startswith('[GNUPG:] VALIDSIG ')]})
+          (out/'signatures.json').write_text(json.dumps({'releases': receipts, 'docker_primary_fingerprint': '9DC858229FC7DD38854AE2D88D81803C0EBFCD88',
+              'docker_key_sha256': hashlib.sha256((base/'docker.asc').read_bytes()).hexdigest(),
+              'ubuntu_keyring_sha256': hashlib.sha256(pathlib.Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg').read_bytes()).hexdigest()}, indent=2)+'\n')
+          PY
+          stage=CANDIDATES_AND_SIMULATION
+          requested=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+          specs=()
+          for package in "${requested[@]}"; do
+            version=$(apt-cache policy "$package" | awk '/Candidate:/ {print $2}')
+            test -n "$version" && test "$version" != '(none)'
+            specs+=("$package=$version")
+          done
+          printf '%s\n' "${specs[@]}" > "$base/requested.txt"
+          # This is the only install-form APT command: -s is mandatory, no sudo.
+          apt-get -s --no-remove install "${specs[@]}" > "$base/simulation.txt" 2>&1
+          stage=TRANSACTION_PROVENANCE
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
+          records = {}
+          for p in sorted((base/'lists').glob('*_Packages*')):
+              if p.name.startswith('download.docker.com_linux_ubuntu_dists_noble_stable_'): origin = 'Docker'
+              elif p.name.startswith(('archive.ubuntu.com_ubuntu_dists_', 'security.ubuntu.com_ubuntu_dists_')): origin = 'Ubuntu'
+              else: raise AssertionError('UNAPPROVED_PACKAGE_INDEX')
+              data = subprocess.check_output(['/usr/lib/apt/apt-helper', 'cat-file', str(p)], text=True)
+              for paragraph in data.split('\n\n'):
+                  fields = dict(line.split(': ', 1) for line in paragraph.splitlines() if ': ' in line and not line.startswith(' '))
+                  if not {'Package','Version','Architecture','Filename','SHA256'} <= fields.keys(): continue
+                  key = (fields['Package'], fields['Version'], fields['Architecture'])
+                  record = {'package': key[0], 'version': key[1], 'architecture': key[2], 'origin': origin,
+                            'filename': fields['Filename'], 'package_sha256': fields['SHA256'], 'index': p.name}
+                  assert re.fullmatch(r'[0-9a-fA-F]{64}', record['package_sha256']), 'INVALID_PACKAGE_DIGEST'
+                  assert not record['filename'].startswith('/') and '..' not in pathlib.PurePosixPath(record['filename']).parts, 'INVALID_PACKAGE_PATH'
+                  records.setdefault(key, []).append(record)
+          simulation = (base/'simulation.txt').read_text()
+          assert not re.search(r'^(Remv|Purg) ', simulation, re.M), 'UNEXPECTED_REMOVAL'
+          transaction = []
+          for line in simulation.splitlines():
+              if not line.startswith('Inst '): continue
+              match = re.fullmatch(r'Inst (\S+)(?: \[[^]]+\])? \((\S+) .*\)', line)
+              assert match, 'UNRECOGNIZED_TRANSACTION_LINE'
+              name, version = match.groups()
+              parts = name.split(':')
+              assert len(parts) <= 2 and (len(parts) == 1 or parts[1] in ('amd64','all')), 'UNEXPECTED_ARCHITECTURE'
+              options = records.get((parts[0], version, 'amd64'), []) + records.get((parts[0], version, 'all'), [])
+              assert options, 'TRANSACTION_PACKAGE_NOT_IN_SIGNED_INDEX'
+              assert len({(r['package_sha256'], r['filename'], r['origin']) for r in options}) == 1, 'AMBIGUOUS_PACKAGE_PROVENANCE'
+              transaction.append(options[0])
+          assert transaction and len({r['package'] for r in transaction}) == len(transaction), 'EMPTY_OR_DUPLICATE_TRANSACTION'
+          by_name = {r['package']: r for r in transaction}
+          candidates = []
+          for spec in (base/'requested.txt').read_text().splitlines():
+              name, version = spec.split('=',1)
+              assert name in by_name and by_name[name]['version'] == version and by_name[name]['origin'] == 'Docker', 'REQUESTED_CANDIDATE_PROVENANCE_FAILED'
+              candidates.append(by_name[name])
+          after = subprocess.check_output(['dpkg-query','-W','-f=${binary:Package}\t${Version}\n'], text=True)
+          assert after == (base/'host-packages-before.txt').read_text(), 'RUNNER_PACKAGE_DATABASE_CHANGED'
+          assert not list((base/'archives').rglob('*.deb')), 'UNEXPECTED_PACKAGE_DOWNLOAD'
+          (out/'candidates.json').write_text(json.dumps(candidates, indent=2)+'\n')
+          proposal = {'simulation_baseline': 'EMPTY_DPKG_STATUS', 'install_recommends': True,
+                      'package_count': len(transaction), 'transaction': transaction, 'docker_installation': 'NO',
+                      'runner_package_database_unchanged': True, 'package_payload_verification': 'NOT_PERFORMED_NO_DEBS_DOWNLOADED',
+                      'provenance': 'APT_AUTHENTICATED_INDEXES_PLUS_EXPLICIT_INRELEASE_SIGNATURE_VERIFICATION',
+                      'simulation_sha256': hashlib.sha256(simulation.encode()).hexdigest()}
+          (out/'dependency-proposal.json').write_text(json.dumps(proposal, indent=2)+'\n')
+          (out/'simulation.txt').write_text(simulation)
+          PY
+          stage=PASS
+
+      - name: Upload only sanitized metadata proposal
+        if: ${{ always() && steps.metadata.outputs.artifact_safe == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: docker-metadata-proposal-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/docker-metadata-report/status.txt
+            ${{ runner.temp }}/docker-metadata-report/runner.json
+            ${{ runner.temp }}/docker-metadata-report/signatures.json
+            ${{ runner.temp }}/docker-metadata-report/candidates.json
+            ${{ runner.temp }}/docker-metadata-report/dependency-proposal.json
+            ${{ runner.temp }}/docker-metadata-report/simulation.txt
+            ${{ runner.temp }}/docker-metadata-report/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
