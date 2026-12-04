@@ -19,3 +19,12 @@ Artifacts contain signature evidence, five candidate versions, the simulated
 transaction, repository package hashes, status and SHA256SUMS. A partial artifact
 or failed run is not proof of success. No repository secrets or checkout are used.
 Any package installation requires a new target-specific review and approval.
+
+Release identities follow the authenticated publisher's schema. Ubuntu requires
+Codename=noble. Docker requires Origin=Docker, Label=Docker CE and Suite=noble;
+its Codename is optional, but must equal noble if present. Signing identity,
+architecture and component checks remain mandatory. Failures produce sanitized
+field-specific failure.json evidence; unexpected text is hashed and redacted.
+
+Offline synthetic regression tests (no network or APT execution):
+`python3 -B tests/test_release_identity.py`

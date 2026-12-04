@@ -45,6 +45,9 @@ jobs:
             code=$?
             trap - EXIT
             printf 'Stage=%s\nExitCode=%s\nDockerInstallation=NO\nPackagePayloadDownloads=NO\n' "$stage" "$code" > "$report/status.txt"
+            if [ "$code" -ne 0 ] && [ ! -f "$report/failure.json" ]; then
+              printf '{"stage":"%s","field":"StageExecution","expected":"exit 0","observed":"exit %s","token":"STAGE_FAILED"}\n' "$stage" "$code" > "$report/failure.json"
+            fi
             (cd "$report"; find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
             if [ "$(du -sb "$report" | cut -f1)" -gt 5242880 ]; then
               printf 'ARTIFACT_SIZE_GATE_FAILED\n' >&2
@@ -125,27 +128,98 @@ jobs:
           stage=SIGNED_METADATA
           apt-get update -o APT::Get::Update::Error-Mode=any > "$base/apt-update.log" 2>&1
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, subprocess
-          base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
-          releases = sorted((base/'lists').glob('*_InRelease'))
-          expected = {
-              'archive.ubuntu.com_ubuntu_dists_noble_InRelease': ('Ubuntu', 'noble', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
-              'archive.ubuntu.com_ubuntu_dists_noble-updates_InRelease': ('Ubuntu', 'noble-updates', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
-              'security.ubuntu.com_ubuntu_dists_noble-security_InRelease': ('Ubuntu', 'noble-security', '/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
-              'download.docker.com_linux_ubuntu_dists_noble_InRelease': ('Docker', 'noble', str(base/'docker.gpg'))}
-          assert {p.name for p in releases} == set(expected), 'UNEXPECTED_RELEASE_SET'
-          receipts = []
-          for p in releases:
-              origin, suite, keyring = expected[p.name]
-              verified = subprocess.run(['gpgv', '--status-fd=1', '--keyring', keyring, str(p)], capture_output=True, text=True)
-              assert verified.returncode == 0 and '[GNUPG:] VALIDSIG ' in verified.stdout, 'RELEASE_SIGNATURE_INVALID'
-              fields = dict(line.split(': ', 1) for line in p.read_text().splitlines() if ': ' in line and not line.startswith(' '))
-              assert fields.get('Origin') == origin and fields.get('Suite') == suite and fields.get('Codename') == 'noble', 'RELEASE_IDENTITY_INVALID'
-              receipts.append({'index': p.name, 'origin': origin, 'suite': suite, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
-                               'valid_signature_fingerprints': [x.split()[2] for x in verified.stdout.splitlines() if x.startswith('[GNUPG:] VALIDSIG ')]})
-          (out/'signatures.json').write_text(json.dumps({'releases': receipts, 'docker_primary_fingerprint': '9DC858229FC7DD38854AE2D88D81803C0EBFCD88',
-              'docker_key_sha256': hashlib.sha256((base/'docker.asc').read_bytes()).hexdigest(),
-              'ubuntu_keyring_sha256': hashlib.sha256(pathlib.Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg').read_bytes()).hexdigest()}, indent=2)+'\n')
+          import hashlib, json, os, pathlib, re, subprocess, sys
+          UBUNTU_PRIMARY = 'F6ECB3762474EDA9D21B7022871920D1991BC93C'
+          DOCKER_PRIMARY = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
+          SAFE_TOKENS = frozenset(('Ubuntu','Docker','CE','Docker CE','Debian','noble','noble-updates','noble-security',
+              'focal','jammy','amd64','arm64','armhf','i386','ppc64el','riscv64','s390x','main','restricted','universe',
+              'multiverse','stable','edge','test','nightly',UBUNTU_PRIMARY,DOCKER_PRIMARY))
+          SAFE_EXPECTATIONS = frozenset(('valid clear-signed Release metadata','valid Release field syntax','exact approved release set'))
+          class ReleaseVerificationError(Exception):
+              def __init__(self, release, stage, field, expected, observed, token):
+                  self.receipt = {'stage': stage, 'release': release, 'field': field, 'token': token,
+                                  'expected': safe_value(expected), 'observed': safe_value(observed)}
+                  super().__init__(token)
+          def safe_value(value):
+              if value is None: return '[MISSING]'
+              value = str(value)
+              if value in SAFE_EXPECTATIONS: return value
+              if value and len(value) <= 256 and all(t in SAFE_TOKENS for t in value.split()) and not re.search(r'[\x00-\x1f\x7f]', value):
+                  return value
+              return '[REDACTED sha256=' + hashlib.sha256(value.encode()).hexdigest() + ' length=' + str(len(value)) + ']'
+          def reject(release, stage, field, expected, observed, token):
+              raise ReleaseVerificationError(release, stage, field, expected, observed, token)
+          def release_policy(origin, suite):
+              return {'Origin': origin, 'Label': 'Ubuntu' if origin == 'Ubuntu' else 'Docker CE', 'Suite': suite,
+                      'Codename': 'noble', 'codename_required': origin == 'Ubuntu',
+                      'primary': UBUNTU_PRIMARY if origin == 'Ubuntu' else DOCKER_PRIMARY,
+                      'architectures': frozenset(('amd64','arm64','armhf','i386','ppc64el','riscv64','s390x')) if origin == 'Ubuntu'
+                          else frozenset(('amd64','arm64','armhf','s390x','ppc64el')),
+                      'components': frozenset(('main','restricted','universe','multiverse')) if origin == 'Ubuntu'
+                          else frozenset(('stable','edge','test','nightly'))}
+          def verify_signed_identity(text, status, returncode, policy, release):
+              signatures = [line.split() for line in status.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
+              if returncode != 0 or not signatures or any(len(s) not in (11,12) for s in signatures):
+                  reject(release,'RELEASE_SIGNATURE','Signature',policy['primary'],None,'RELEASE_SIGNATURE_INVALID')
+              for signature in signatures:
+                  primary = signature[11] if len(signature) == 12 else signature[2]
+                  if primary != policy['primary']:
+                      reject(release,'RELEASE_SIGNATURE','SigningPrimaryFingerprint',policy['primary'],primary,'SIGNING_IDENTITY_INVALID')
+              text = text.replace('\r\n','\n')
+              header, separator, rest = text.partition('\n\n')
+              body, boundary, armor = rest.partition('-----BEGIN PGP SIGNATURE-----')
+              if not separator or not boundary or not re.fullmatch(r'-----BEGIN PGP SIGNED MESSAGE-----\nHash: [A-Z0-9, ]+', header) or '\r' in text:
+                  reject(release,'RELEASE_IDENTITY','Metadata','valid clear-signed Release metadata',None,'RELEASE_METADATA_MALFORMED')
+              fields = {}
+              for line in body.splitlines():
+                  if not line: continue
+                  if line.startswith((' ', '\t')):
+                      if not fields: reject(release,'RELEASE_IDENTITY','Metadata','valid Release field syntax',None,'RELEASE_METADATA_MALFORMED')
+                      continue
+                  match = re.fullmatch(r'([A-Za-z][A-Za-z0-9-]*):(?:[ \t](.*))?', line)
+                  if not match or match[1] in fields:
+                      reject(release,'RELEASE_IDENTITY','Metadata','valid Release field syntax',None,'RELEASE_METADATA_MALFORMED')
+                  fields[match[1]] = match[2] or ''
+              # Ubuntu publishes Codename; Docker's authenticated Release schema omits it.
+              # A present Docker Codename must still match; no arbitrary value is accepted.
+              for field in ('Origin','Label','Suite','Codename'):
+                  if field == 'Codename' and not policy['codename_required'] and field not in fields: continue
+                  if fields.get(field) != policy[field]:
+                      reject(release,'RELEASE_IDENTITY',field,policy[field],fields.get(field),'RELEASE_IDENTITY_INVALID')
+              for field, allowed in (('Architectures',policy['architectures']),('Components',policy['components'])):
+                  raw = fields.get(field)
+                  values = raw.split() if raw is not None else []
+                  required = {'amd64'} if field == 'Architectures' else (set(allowed) if policy['Origin'] == 'Ubuntu' else {'stable'})
+                  if not values or len(values) != len(set(values)) or not required <= set(values) or not set(values) <= allowed:
+                      reject(release,'RELEASE_IDENTITY',field,' '.join(sorted(required)),raw,'RELEASE_IDENTITY_INVALID')
+              return {k:fields[k] for k in ('Origin','Label','Suite','Codename','Architectures','Components') if k in fields}
+          def main():
+              base, out = pathlib.Path(os.environ['METADATA_BASE']), pathlib.Path(os.environ['REPORT_DIR'])
+              releases = sorted((base/'lists').glob('*_InRelease'))
+              expected = {
+                  'archive.ubuntu.com_ubuntu_dists_noble_InRelease': ('Ubuntu','noble','/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+                  'archive.ubuntu.com_ubuntu_dists_noble-updates_InRelease': ('Ubuntu','noble-updates','/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+                  'security.ubuntu.com_ubuntu_dists_noble-security_InRelease': ('Ubuntu','noble-security','/usr/share/keyrings/ubuntu-archive-keyring.gpg'),
+                  'download.docker.com_linux_ubuntu_dists_noble_InRelease': ('Docker','noble',str(base/'docker.gpg'))}
+              receipts = []
+              try:
+                  if {p.name for p in releases} != set(expected):
+                      reject('release-set','RELEASE_IDENTITY','ReleaseSet','exact approved release set',None,'UNEXPECTED_RELEASE_SET')
+                  for p in releases:
+                      origin, suite, keyring = expected[p.name]
+                      verified = subprocess.run(['gpgv','--status-fd=1','--keyring',keyring,str(p)],capture_output=True,text=True)
+                      fields = verify_signed_identity(p.read_text(),verified.stdout,verified.returncode,release_policy(origin,suite),p.name)
+                      receipts.append({'index':p.name,'origin':origin,'suite':suite,'fields':fields,
+                          'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
+                          'valid_signature_fingerprints':[x.split()[2] for x in verified.stdout.splitlines() if x.startswith('[GNUPG:] VALIDSIG ')]})
+              except ReleaseVerificationError as error:
+                  (out/'failure.json').write_text(json.dumps(error.receipt,indent=2)+'\n')
+                  print(json.dumps(error.receipt),file=sys.stderr)
+                  raise SystemExit(1)
+              (out/'signatures.json').write_text(json.dumps({'releases':receipts,'docker_primary_fingerprint':DOCKER_PRIMARY,
+                  'docker_key_sha256':hashlib.sha256((base/'docker.asc').read_bytes()).hexdigest(),
+                  'ubuntu_keyring_sha256':hashlib.sha256(pathlib.Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg').read_bytes()).hexdigest()},indent=2)+'\n')
+          main()
           PY
           stage=CANDIDATES_AND_SIMULATION
           requested=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
@@ -221,6 +295,7 @@ jobs:
             ${{ runner.temp }}/docker-metadata-report/status.txt
             ${{ runner.temp }}/docker-metadata-report/runner.json
             ${{ runner.temp }}/docker-metadata-report/signatures.json
+            ${{ runner.temp }}/docker-metadata-report/failure.json
             ${{ runner.temp }}/docker-metadata-report/candidates.json
             ${{ runner.temp }}/docker-metadata-report/dependency-proposal.json
             ${{ runner.temp }}/docker-metadata-report/simulation.txt
